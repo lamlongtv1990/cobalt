@@ -198,27 +198,34 @@
     if (window.__ltlHomeFeedPatched) return;
     window.__ltlHomeFeedPatched = true;
 
-    let service = null;
-    function sendBatch(videos) {
-        if (typeof H5vccPlatformService === 'undefined' || !H5vccPlatformService.has('dev.cobalt.ltl.home')) return;
-        if (!service) service = H5vccPlatformService.open('dev.cobalt.ltl.home', () => {});
-        const json = JSON.stringify({ videos });
-        let buf;
-        if (typeof TextEncoder !== 'undefined') {
-            buf = new TextEncoder().encode(json).buffer;
-        } else {
-            const text = unescape(encodeURIComponent(json));
-            const bytes = new Uint8Array(text.length);
-            for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-            buf = bytes.buffer;
+    function sendToNative(payload) {
+        if (typeof H5vccPlatformService === 'undefined' || !H5vccPlatformService.has('dev.cobalt.ltl.home')) {
+            return false;
         }
         try {
-            service.send(buf);
+            if (!window.__ltlHomeService) {
+                window.__ltlHomeService = H5vccPlatformService.open('dev.cobalt.ltl.home', () => {});
+            }
+            if (!window.__ltlHomeService) return false;
+            const json = JSON.stringify(payload);
+            let buf;
+            if (typeof TextEncoder !== 'undefined') {
+                buf = new TextEncoder().encode(json).buffer;
+            } else {
+                const text = unescape(encodeURIComponent(json));
+                const bytes = new Uint8Array(text.length);
+                for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+                buf = bytes.buffer;
+            }
+            window.__ltlHomeService.send(buf);
+            return true;
         } catch (_) {
-            try { service.close(); } catch (__) {}
-            service = null;
+            try { if (window.__ltlHomeService) window.__ltlHomeService.close(); } catch (__) {}
+            window.__ltlHomeService = null;
+            return false;
         }
     }
+    window.__ltlSendHomeService = sendToNative;
 
     function readText(obj) {
         if (!obj) return '';
@@ -276,7 +283,9 @@
                         const key = videos.map(v => v.id).join(',');
                         if (key !== lastKey) {
                             lastKey = key;
-                            setTimeout(() => sendBatch(videos), 800);
+                            setTimeout(() => {
+                                if (!sendToNative({ videos })) lastKey = '';
+                            }, 800);
                         }
                     }
                 }
@@ -664,4 +673,207 @@
             }
         });
     }
+})();
+/* === MỞ THẲNG Ô TÌM KIẾM YOUTUBE TỪ VOICE SEARCH (V2 - H5VCC DEEPLINK) === */
+(() => {
+    if (window.__ltlVoiceSearchV2) return;
+    window.__ltlVoiceSearchV2 = true;
+
+    let lastHandled = '';
+
+    function extractQueryFromUrl(url) {
+        if (typeof url !== 'string' || !url) return '';
+        const m = url.match(/[?&#](?:q|search_query)=([^&#]+)/i);
+        if (!m || !m[1]) return '';
+        try {
+            return decodeURIComponent(m[1].replace(/\+/g, ' ')).trim();
+        } catch (_) {
+            return '';
+        }
+    }
+
+    function dispatchSearch(query, tries) {
+        if (!query || tries > 60) return;
+
+        // Chờ qua màn hình chào mừng (nếu đang mở lần đầu) và chờ _yttv sẵn sàng
+        const entry = window._yttv && Object.values(window._yttv).find(
+            item => item && item.instance && typeof item.instance.resolveCommand === 'function'
+        );
+        if (!entry || !document.body) {
+            setTimeout(() => dispatchSearch(query, tries + 1), 250);
+            return;
+        }
+
+        // Gọi thẳng searchEndpoint của YouTube TV để điền từ khóa vào ô tìm kiếm và hiện kết quả
+        setTimeout(() => {
+            try {
+                entry.instance.resolveCommand({ searchEndpoint: { query } });
+            } catch (_) {}
+        }, 400);
+    }
+
+    function handleDeepLink(url, tag) {
+        const query = extractQueryFromUrl(url);
+        if (!query) return;
+        const key = `${tag}|${query}|${Date.now() >> 11}`; // chống lặp trong ~2 giây
+        if (key === lastHandled) return;
+        lastHandled = key;
+        dispatchSearch(query, 0);
+    }
+
+    // 1. Đọc từ URL hiện tại (nếu có)
+    handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'loc');
+    window.addEventListener('hashchange', () => {
+        handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'hash');
+    });
+
+    // 2. Đọc từ Cobalt h5vcc.runtime (initialDeepLink + onDeepLink)
+    function hookH5vcc(tries) {
+        const rt = window.h5vcc && window.h5vcc.runtime;
+        if (!rt) {
+            if (tries < 40) setTimeout(() => hookH5vcc(tries + 1), 200);
+            return;
+        }
+        try {
+            if (rt.initialDeepLink) {
+                handleDeepLink(rt.initialDeepLink, 'init');
+            }
+        } catch (_) {}
+        try {
+            if (rt.onDeepLink && typeof rt.onDeepLink.addListener === 'function') {
+                rt.onDeepLink.addListener(url => handleDeepLink(url, 'live'));
+            }
+        } catch (_) {}
+    }
+    hookH5vcc(0);
+})();
+/* === CHECKBOX "SearchWithYTB" TRONG CÀI ĐẶT -> KHÁC (MẶC ĐỊNH TRUE) === */
+(() => {
+    if (window.__ltlSearchWithYtbSetting) return;
+    window.__ltlSearchWithYtbSetting = true;
+
+    const STORAGE_KEY = 'ltl_SearchWithYTB';
+    let lastMiscPopup = null;
+
+    function getPref() {
+        try {
+            const v = localStorage.getItem(STORAGE_KEY);
+            return v === null ? true : v === '1';
+        } catch (_) {
+            return true;
+        }
+    }
+
+    function sendPrefToNative(val) {
+        return typeof window.__ltlSendHomeService === 'function' &&
+            window.__ltlSendHomeService({ SearchWithYTB: !!val });
+    }
+
+    function setPref(val) {
+        const b = !!val;
+        try { localStorage.setItem(STORAGE_KEY, b ? '1' : '0'); } catch (_) {}
+        sendPrefToNative(b);
+    }
+
+    // Đồng bộ giá trị mặc định (true) xuống SharedPreferences ngay khi mở app
+    (function syncInitial(tries) {
+        if (sendPrefToNative(getPref())) return;
+        if (tries < 30) setTimeout(() => syncInitial(tries + 1), 300);
+    })(0);
+
+    function isToggleItem(it) {
+        const cmds = it && it.compactLinkRenderer &&
+            it.compactLinkRenderer.serviceEndpoint &&
+            it.compactLinkRenderer.serviceEndpoint.commandExecutorCommand &&
+            it.compactLinkRenderer.serviceEndpoint.commandExecutorCommand.commands;
+        return Array.isArray(cmds) && cmds.some(c => c && c.ltlToggleSearchWithYTB);
+    }
+
+    function buildCheckboxItem(checked) {
+        return {
+            compactLinkRenderer: {
+                title: { simpleText: 'Tìm kiếm giọng nói vào YouTube' },
+                subtitle: { simpleText: 'Search for voice on YouTube' },
+                icon: { iconType: 'SEARCH' },
+                secondaryIcon: { iconType: checked ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' },
+                serviceEndpoint: {
+                    commandExecutorCommand: {
+                        commands: [{ ltlToggleSearchWithYTB: true }]
+                    }
+                }
+            }
+        };
+    }
+
+    function installHook() {
+        if (!window._yttv) return;
+        Object.keys(window._yttv).forEach(k => {
+            const inst = window._yttv[k] && window._yttv[k].instance;
+            if (!inst || typeof inst.resolveCommand !== 'function') return;
+            if (inst.resolveCommand.__ltlSearchWithYtbHooked) return;
+
+            const orig = inst.resolveCommand;
+            const wrapped = function (cmd, arg) {
+                try {
+                    // 1. Khi bấm vào checkbox SearchWithYTB
+                    const isToggle = cmd && (
+                        cmd.ltlToggleSearchWithYTB ||
+                        (cmd.commandExecutorCommand && Array.isArray(cmd.commandExecutorCommand.commands) &&
+                            cmd.commandExecutorCommand.commands.some(c => c && c.ltlToggleSearchWithYTB))
+                    );
+                    if (isToggle) {
+                        const next = !getPref();
+                        setPref(next);
+                        if (lastMiscPopup) {
+                            const updated = JSON.parse(JSON.stringify(lastMiscPopup));
+                            const list = updated.openPopupAction.popup.overlaySectionRenderer.overlay
+                                .overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content
+                                .overlayPanelItemListRenderer;
+                            if (list && Array.isArray(list.items)) {
+                                const idx = list.items.findIndex(isToggleItem);
+                                if (idx >= 0) {
+                                    list.items[idx].compactLinkRenderer.secondaryIcon = {
+                                        iconType: next ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK'
+                                    };
+                                    list.selectedIndex = idx;
+                                }
+                            }
+                            updated.openPopupAction.shouldMatchUniqueId = true;
+                            updated.openPopupAction.updateAction = true;
+                            return orig.call(this, updated, arg);
+                        }
+                        return true;
+                    }
+
+                    // 2. Khi mở mục "Khác" (tt-miscellaneous-settings) -> chèn thêm checkbox
+                    if (cmd && cmd.openPopupAction && cmd.openPopupAction.uniqueId === 'tt-miscellaneous-settings') {
+                        const list = cmd.openPopupAction.popup &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content &&
+                            cmd.openPopupAction.popup.overlaySectionRenderer.overlay.overlayTwoPanelRenderer.actionPanel.overlayPanelRenderer.content.overlayPanelItemListRenderer;
+
+                        if (list && Array.isArray(list.items)) {
+                            if (!list.items.some(isToggleItem)) {
+                                list.items.push(buildCheckboxItem(getPref()));
+                            }
+                            lastMiscPopup = JSON.parse(JSON.stringify(cmd));
+                        }
+                    }
+                } catch (_) {}
+                return orig.apply(this, arguments);
+            };
+            wrapped.__ltlSearchWithYtbHooked = true;
+            inst.resolveCommand = wrapped;
+        });
+    }
+
+    let ticks = 0;
+    const timer = setInterval(() => {
+        installHook();
+        if (++ticks >= 40) clearInterval(timer);
+    }, 400);
 })();
