@@ -665,16 +665,16 @@
         });
     }
 })();
-/* === MỞ THẲNG Ô TÌM KIẾM YOUTUBE KHI NHẬN VOICE SEARCH TỪ MÀN HÌNH CHÍNH === */
+/* === MỞ THẲNG Ô TÌM KIẾM YOUTUBE TỪ VOICE SEARCH (V2 - H5VCC DEEPLINK) === */
 (() => {
-    if (window.__ltlVoiceSearchPatched) return;
-    window.__ltlVoiceSearchPatched = true;
+    if (window.__ltlVoiceSearchV2) return;
+    window.__ltlVoiceSearchV2 = true;
 
     let lastHandled = '';
 
-    function extractSearchQuery() {
-        const src = `${location.hash || ''}&${location.search || ''}`;
-        const m = src.match(/[?&#](?:q|search_query)=([^&#]+)/i);
+    function extractQueryFromUrl(url) {
+        if (typeof url !== 'string' || !url) return '';
+        const m = url.match(/[?&#](?:q|search_query)=([^&#]+)/i);
         if (!m || !m[1]) return '';
         try {
             return decodeURIComponent(m[1].replace(/\+/g, ' ')).trim();
@@ -684,35 +684,57 @@
     }
 
     function dispatchSearch(query, tries) {
-        if (!query || tries > 40) return;
+        if (!query || tries > 60) return;
+
+        // Chờ qua màn hình chào mừng (nếu đang mở lần đầu) và chờ _yttv sẵn sàng
         const entry = window._yttv && Object.values(window._yttv).find(
             item => item && item.instance && typeof item.instance.resolveCommand === 'function'
         );
-        if (!entry) {
+        if (!entry || !document.body) {
             setTimeout(() => dispatchSearch(query, tries + 1), 250);
             return;
         }
 
-        // Chờ ngắn để xem YouTube TV có tự mở đúng ô tìm kiếm chưa; nếu chưa thì ép mở searchEndpoint
+        // Gọi thẳng searchEndpoint của YouTube TV để điền từ khóa vào ô tìm kiếm và hiện kết quả
         setTimeout(() => {
-            const box = document.querySelector('ytlr-search-text-box');
-            const current = box ? (box.textContent || '').trim().toLowerCase() : '';
-            if (current && current.includes(query.toLowerCase())) return;
             try {
                 entry.instance.resolveCommand({ searchEndpoint: { query } });
             } catch (_) {}
-        }, 500);
+        }, 400);
     }
 
-    function checkVoiceSearch() {
-        const query = extractSearchQuery();
+    function handleDeepLink(url, tag) {
+        const query = extractQueryFromUrl(url);
         if (!query) return;
-        const key = `${location.hash}|${query}`;
+        const key = `${tag}|${query}|${Date.now() >> 11}`; // chống lặp trong ~2 giây
         if (key === lastHandled) return;
         lastHandled = key;
         dispatchSearch(query, 0);
     }
 
-    window.addEventListener('hashchange', checkVoiceSearch);
-    checkVoiceSearch();
+    // 1. Đọc từ URL hiện tại (nếu có)
+    handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'loc');
+    window.addEventListener('hashchange', () => {
+        handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'hash');
+    });
+
+    // 2. Đọc từ Cobalt h5vcc.runtime (initialDeepLink + onDeepLink)
+    function hookH5vcc(tries) {
+        const rt = window.h5vcc && window.h5vcc.runtime;
+        if (!rt) {
+            if (tries < 40) setTimeout(() => hookH5vcc(tries + 1), 200);
+            return;
+        }
+        try {
+            if (rt.initialDeepLink) {
+                handleDeepLink(rt.initialDeepLink, 'init');
+            }
+        } catch (_) {}
+        try {
+            if (rt.onDeepLink && typeof rt.onDeepLink.addListener === 'function') {
+                rt.onDeepLink.addListener(url => handleDeepLink(url, 'live'));
+            }
+        } catch (_) {}
+    }
+    hookH5vcc(0);
 })();
