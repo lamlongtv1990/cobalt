@@ -503,3 +503,165 @@
     };
     startObserver();
 })();
+/* === TỰ ĐỘNG ĐIỀN ĐỀ XUẤT CHO "TRANG CHỦ" KHI MỞ LẦN ĐẦU (TRỐNG LỊCH SỬ) === */
+(() => {
+    if (window.__ltlEmptyHomeFix) return;
+    window.__ltlEmptyHomeFix = true;
+
+    const FALLBACK_ENDPOINTS = [
+        { browseId: 'FEtopics_music' },
+        { browseId: 'FEtopics_sports' },
+        { browseId: 'FEtopics_gaming' }
+    ];
+
+    let cachedShelves = null;
+    let fetching = false;
+    let softReloaded = false;
+
+    function isHomeRoute() {
+        const h = location.hash || '';
+        if (h.includes('watch') || h.includes('search') || h.includes('settings') ||
+            h.includes('library') || h.includes('subscriptions')) return false;
+        return !h || h === '#' || h === '#/' || h.startsWith('#/?') || h.includes('FEwhat_to_watch');
+    }
+
+    function hasVideoShelves(contents) {
+        if (!Array.isArray(contents)) return false;
+        return contents.some(it =>
+            it && it.shelfRenderer && it.shelfRenderer.content &&
+            it.shelfRenderer.content.horizontalListRenderer &&
+            Array.isArray(it.shelfRenderer.content.horizontalListRenderer.items) &&
+            it.shelfRenderer.content.horizontalListRenderer.items.some(x => x && x.tileRenderer)
+        );
+    }
+
+    function extractShelves(data) {
+        const out = [];
+        const pushFrom = arr => {
+            if (!Array.isArray(arr)) return;
+            for (let i = 0; i < arr.length && out.length < 4; i++) {
+                const it = arr[i];
+                const items = it && it.shelfRenderer && it.shelfRenderer.content &&
+                    it.shelfRenderer.content.horizontalListRenderer &&
+                    it.shelfRenderer.content.horizontalListRenderer.items;
+                if (Array.isArray(items) && items.some(x => x && x.tileRenderer)) {
+                    out.push(it);
+                }
+            }
+        };
+
+        const tv = data && data.contents && data.contents.tvBrowseRenderer && data.contents.tvBrowseRenderer.content;
+        if (!tv) return out;
+
+        // Dạng 1: danh sách trực tiếp
+        pushFrom(tv.tvSurfaceContentRenderer && tv.tvSurfaceContentRenderer.content &&
+            tv.tvSurfaceContentRenderer.content.sectionListRenderer &&
+            tv.tvSurfaceContentRenderer.content.sectionListRenderer.contents);
+
+        // Dạng 2: tab con (tvSecondaryNavRenderer)
+        const nav = tv.tvSecondaryNavRenderer && tv.tvSecondaryNavRenderer.sections;
+        if (!out.length && Array.isArray(nav)) {
+            for (let i = 0; i < nav.length && out.length < 4; i++) {
+                const tabs = nav[i] && nav[i].tvSecondaryNavSectionRenderer && nav[i].tvSecondaryNavSectionRenderer.tabs;
+                if (!Array.isArray(tabs)) continue;
+                for (let j = 0; j < tabs.length && out.length < 4; j++) {
+                    const sec = tabs[j] && tabs[j].tabRenderer && tabs[j].tabRenderer.content &&
+                        tabs[j].tabRenderer.content.tvSurfaceContentRenderer &&
+                        tabs[j].tabRenderer.content.tvSurfaceContentRenderer.content &&
+                        tabs[j].tabRenderer.content.tvSurfaceContentRenderer.content.sectionListRenderer &&
+                        tabs[j].tabRenderer.content.tvSurfaceContentRenderer.content.sectionListRenderer.contents;
+                    pushFrom(sec);
+                }
+            }
+        }
+        return out;
+    }
+
+    function triggerSoftReloadHome() {
+        if (softReloaded || !isHomeRoute()) return;
+        const video = document.querySelector('video');
+        if (video && !video.paused && video.readyState >= 2) return;
+        try {
+            if (!window._yttv) return;
+            const entry = Object.values(window._yttv).find(
+                item => item && item.instance && typeof item.instance.resolveCommand === 'function'
+            );
+            if (entry) {
+                softReloaded = true;
+                entry.instance.resolveCommand({ signalAction: { signal: 'SOFT_RELOAD_PAGE' } });
+            }
+        } catch (_) {}
+    }
+
+    const prevParse = JSON.parse;
+
+    function fetchFallbackShelves() {
+        if (fetching || cachedShelves) return;
+        const apiKey = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('INNERTUBE_API_KEY')) ||
+            (window.yt && window.yt.config_ && window.yt.config_.INNERTUBE_API_KEY);
+        const context = (window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('INNERTUBE_CONTEXT')) ||
+            (window.yt && window.yt.config_ && window.yt.config_.INNERTUBE_CONTEXT);
+        if (!apiKey || !context) return;
+
+        fetching = true;
+        const url = `/youtubei/v1/browse?key=${encodeURIComponent(apiKey)}&prettyPrint=false`;
+
+        Promise.all(FALLBACK_ENDPOINTS.slice(0, 2).map(ep =>
+            fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ context, browseId: ep.browseId })
+            })
+            .then(r => r.ok ? r.text() : '')
+            .then(txt => txt ? extractShelves(prevParse(txt)) : [])
+            .catch(() => [])
+        )).then(results => {
+            const merged = [];
+            results.forEach(list => {
+                for (let i = 0; i < list.length && merged.length < 6; i++) merged.push(list[i]);
+            });
+            if (merged.length) {
+                cachedShelves = merged;
+                triggerSoftReloadHome();
+            }
+        }).finally(() => {
+            fetching = false;
+        });
+    }
+
+    const wrappedParse = function () {
+        const res = prevParse.apply(this, arguments);
+        try {
+            const sec = res && typeof res === 'object' &&
+                res.contents && res.contents.tvBrowseRenderer &&
+                res.contents.tvBrowseRenderer.content &&
+                res.contents.tvBrowseRenderer.content.tvSurfaceContentRenderer &&
+                res.contents.tvBrowseRenderer.content.tvSurfaceContentRenderer.content &&
+                res.contents.tvBrowseRenderer.content.tvSurfaceContentRenderer.content.sectionListRenderer;
+
+            if (sec && Array.isArray(sec.contents) && isHomeRoute()) {
+                if (hasVideoShelves(sec.contents)) {
+                    // YouTube đã có đề xuất thật -> giải phóng cache tạm
+                    cachedShelves = null;
+                } else if (cachedShelves && cachedShelves.length) {
+                    const cloned = prevParse(JSON.stringify(cachedShelves));
+                    for (let i = 0; i < cloned.length; i++) sec.contents.push(cloned[i]);
+                } else {
+                    fetchFallbackShelves();
+                }
+            }
+        } catch (_) {}
+        return res;
+    };
+
+    JSON.parse = wrappedParse;
+    window.JSON.parse = wrappedParse;
+    if (window._yttv && typeof window._yttv === 'object') {
+        Object.keys(window._yttv).forEach(k => {
+            const item = window._yttv[k];
+            if (item && item.JSON && typeof item.JSON.parse === 'function') {
+                item.JSON.parse = wrappedParse;
+            }
+        });
+    }
+})();
