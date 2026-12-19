@@ -805,7 +805,7 @@
         return {
             compactLinkRenderer: {
                 title: { simpleText: 'Tìm kiếm giọng nói vào YouTube' },
-                subtitle: { simpleText: 'SearchWithYTB' },
+                subtitle: { simpleText: 'Search for voice on YouTube' },
                 icon: { iconType: 'SEARCH' },
                 secondaryIcon: { iconType: checked ? 'CHECK_BOX' : 'CHECK_BOX_OUTLINE_BLANK' },
                 serviceEndpoint: {
