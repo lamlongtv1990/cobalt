@@ -198,27 +198,34 @@
     if (window.__ltlHomeFeedPatched) return;
     window.__ltlHomeFeedPatched = true;
 
-    let service = null;
-    function sendBatch(videos) {
-        if (typeof H5vccPlatformService === 'undefined' || !H5vccPlatformService.has('dev.cobalt.ltl.home')) return;
-        if (!service) service = H5vccPlatformService.open('dev.cobalt.ltl.home', () => {});
-        const json = JSON.stringify({ videos });
-        let buf;
-        if (typeof TextEncoder !== 'undefined') {
-            buf = new TextEncoder().encode(json).buffer;
-        } else {
-            const text = unescape(encodeURIComponent(json));
-            const bytes = new Uint8Array(text.length);
-            for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-            buf = bytes.buffer;
+    function sendToNative(payload) {
+        if (typeof H5vccPlatformService === 'undefined' || !H5vccPlatformService.has('dev.cobalt.ltl.home')) {
+            return false;
         }
         try {
-            service.send(buf);
+            if (!window.__ltlHomeService) {
+                window.__ltlHomeService = H5vccPlatformService.open('dev.cobalt.ltl.home', () => {});
+            }
+            if (!window.__ltlHomeService) return false;
+            const json = JSON.stringify(payload);
+            let buf;
+            if (typeof TextEncoder !== 'undefined') {
+                buf = new TextEncoder().encode(json).buffer;
+            } else {
+                const text = unescape(encodeURIComponent(json));
+                const bytes = new Uint8Array(text.length);
+                for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+                buf = bytes.buffer;
+            }
+            window.__ltlHomeService.send(buf);
+            return true;
         } catch (_) {
-            try { service.close(); } catch (__) {}
-            service = null;
+            try { if (window.__ltlHomeService) window.__ltlHomeService.close(); } catch (__) {}
+            window.__ltlHomeService = null;
+            return false;
         }
     }
+    window.__ltlSendHomeService = sendToNative;
 
     function readText(obj) {
         if (!obj) return '';
@@ -276,7 +283,9 @@
                         const key = videos.map(v => v.id).join(',');
                         if (key !== lastKey) {
                             lastKey = key;
-                            setTimeout(() => sendBatch(videos), 800);
+                            setTimeout(() => {
+                                if (!sendToNative({ videos })) lastKey = '';
+                            }, 800);
                         }
                     }
                 }
@@ -744,7 +753,6 @@
     window.__ltlSearchWithYtbSetting = true;
 
     const STORAGE_KEY = 'ltl_SearchWithYTB';
-    let service = null;
     let lastMiscPopup = null;
 
     function getPref() {
@@ -757,28 +765,8 @@
     }
 
     function sendPrefToNative(val) {
-        if (typeof H5vccPlatformService === 'undefined' || !H5vccPlatformService.has('dev.cobalt.ltl.home')) {
-            return false;
-        }
-        try {
-            if (!service) service = H5vccPlatformService.open('dev.cobalt.ltl.home', () => {});
-            const json = JSON.stringify({ SearchWithYTB: !!val });
-            let buf;
-            if (typeof TextEncoder !== 'undefined') {
-                buf = new TextEncoder().encode(json).buffer;
-            } else {
-                const text = unescape(encodeURIComponent(json));
-                const bytes = new Uint8Array(text.length);
-                for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-                buf = bytes.buffer;
-            }
-            service.send(buf);
-            return true;
-        } catch (_) {
-            try { if (service) service.close(); } catch (__) {}
-            service = null;
-            return false;
-        }
+        return typeof window.__ltlSendHomeService === 'function' &&
+            window.__ltlSendHomeService({ SearchWithYTB: !!val });
     }
 
     function setPref(val) {
