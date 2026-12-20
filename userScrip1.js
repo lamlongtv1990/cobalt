@@ -1,6 +1,6 @@
 /* === PATCH: WIDEVINE L3 + AUTO GUEST MODE (BẢN GỐC GỠ RELOAD) === */
 (() => {
-    // 1. FIX WIDEVINE L3 (Amlogic decoder.secure / CryptoException 6)
+    // 1. FIX WIDEVINE L3 (Amlogic decoder.secure / CryptoException 6 - Tối ưu tốc độ lần đầu)
     if (typeof navigator !== 'undefined' &&
         typeof navigator.requestMediaKeySystemAccess === 'function' &&
         !navigator.requestMediaKeySystemAccess.__l3Patched) {
@@ -11,37 +11,78 @@
         const L3_KEY = 'tt_force_l3_until';
         const RELOAD_GUARD_KEY = 'tt_l3_reloaded_vid';
         const WEEK_MS = 7 * 86400000;
+        const CACHE_TTL_MS = 15000;
 
         let useL3 = FORCE_L3;
         if (!useL3) {
             try { useL3 = Number(localStorage.getItem(L3_KEY)) > Date.now(); } catch (_) {}
         }
 
+        let drmWarmed = false;
+        const accessCache = new Map();
+
         function stripHwRobustness(configs) {
-            if (!Array.isArray(configs)) return configs;
-            return configs.map(cfg => {
+            let changed = false;
+            if (!Array.isArray(configs)) return { configs, changed };
+            const out = configs.map(cfg => {
                 if (!cfg || typeof cfg !== 'object') return cfg;
                 const copy = Object.assign({}, cfg);
                 ['videoCapabilities', 'audioCapabilities'].forEach(field => {
-                    if (Array.isArray(copy[field])) {
-                        copy[field] = copy[field].map(cap => {
-                            if (!cap || typeof cap !== 'object') return cap;
-                            const next = Object.assign({}, cap);
-                            if (typeof next.robustness === 'string' && next.robustness.indexOf('HW_') === 0) {
-                                next.robustness = 'SW_SECURE_CRYPTO';
-                            }
-                            return next;
-                        });
+                    if (!Array.isArray(copy[field])) return;
+                    const seen = new Set();
+                    const deduped = [];
+                    for (let i = 0; i < copy[field].length; i++) {
+                        const cap = copy[field][i];
+                        if (!cap || typeof cap !== 'object') {
+                            deduped.push(cap);
+                            continue;
+                        }
+                        const next = Object.assign({}, cap);
+                        if (typeof next.robustness === 'string' && next.robustness.indexOf('HW_') === 0) {
+                            next.robustness = 'SW_SECURE_CRYPTO';
+                            changed = true;
+                        }
+                        const k = `${next.contentType || ''}|${next.robustness || ''}|${next.encryptionScheme || ''}`;
+                        if (seen.has(k)) {
+                            changed = true;
+                        } else {
+                            seen.add(k);
+                            deduped.push(next);
+                        }
                     }
+                    copy[field] = deduped;
                 });
                 return copy;
             });
+            return { configs: out, changed };
         }
 
         function requestL3(config, fallbackSystem) {
-            return original(L3_SYSTEM, config)
-                .catch(() => original(L3_SYSTEM, stripHwRobustness(config)))
-                .catch(() => original(fallbackSystem, config));
+            drmWarmed = true;
+            const { configs: cleanConfig, changed } = stripHwRobustness(config);
+
+            let cacheKey = '';
+            try { cacheKey = JSON.stringify(cleanConfig); } catch (_) {}
+            if (cacheKey) {
+                const hit = accessCache.get(cacheKey);
+                if (hit && hit.exp > Date.now()) return hit.promise;
+            }
+
+            // Gọi thẳng L3 với SW_SECURE_CRYPTO đã khử trùng lặp trước, tránh dò HW_SECURE_* gây khựng
+            let promise = original(L3_SYSTEM, cleanConfig);
+            if (changed) {
+                promise = promise.catch(() => original(L3_SYSTEM, config));
+            }
+            promise = promise.catch(() => original(fallbackSystem, cleanConfig));
+
+            if (cacheKey) {
+                accessCache.set(cacheKey, { promise, exp: Date.now() + CACHE_TTL_MS });
+                promise.catch(() => {
+                    const cur = accessCache.get(cacheKey);
+                    if (cur && cur.promise === promise) accessCache.delete(cacheKey);
+                });
+            }
+            return promise;
         }
 
         const wrapped = (system, config) => {
@@ -55,6 +96,28 @@
         };
         wrapped.__l3Patched = true;
         navigator.requestMediaKeySystemAccess = wrapped;
+
+        // Pre-warm MediaDrm L3 + MediaCodecList ở nền ngay khi vừa mở app (trước khi bấm Play)
+        if (useL3) {
+            setTimeout(() => {
+                if (drmWarmed) return;
+                drmWarmed = true;
+                try {
+                    original(L3_SYSTEM, [{
+                        initDataTypes: ['cenc'],
+                        audioCapabilities: [
+                            { contentType: 'audio/mp4; codecs="mp4a.40.2"', robustness: 'SW_SECURE_CRYPTO' }
+                        ],
+                        videoCapabilities: [
+                            { contentType: 'video/mp4; codecs="avc1.4d401f"', robustness: 'SW_SECURE_CRYPTO' },
+                            { contentType: 'video/webm; codecs="vp9"', robustness: 'SW_SECURE_CRYPTO' }
+                        ]
+                    }])
+                    .then(access => access && typeof access.createMediaKeys === 'function' ? access.createMediaKeys() : null)
+                    .catch(() => {});
+                } catch (_) {}
+            }, 300);
+        }
 
         if (!FORCE_L3) {
             let sawEncrypted = false;
