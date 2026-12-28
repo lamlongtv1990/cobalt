@@ -737,12 +737,27 @@
         });
     }
 })();
-/* === MỞ THẲNG Ô TÌM KIẾM YOUTUBE TỪ VOICE SEARCH (V2 - H5VCC DEEPLINK) === */
+/* === MỞ THẲNG Ô TÌM KIẾM & PHÁT VIDEO YOUTUBE TỪ DEEPLINK (V3 - H5VCC DEEPLINK) === */
 (() => {
     if (window.__ltlVoiceSearchV2) return;
     window.__ltlVoiceSearchV2 = true;
 
-    let lastHandled = '';
+    let lastSearchHandled = '';
+    let lastWatchId = '';
+    let lastWatchAt = 0;
+    let deepLinkSeq = 0;
+    let lastUserKeyAt = 0;
+
+    window.addEventListener('keydown', e => {
+        if (e && e.isTrusted) lastUserKeyAt = Date.now();
+    }, true);
+
+    function findYttvEntry() {
+        if (!window._yttv || typeof window._yttv !== 'object') return null;
+        return Object.values(window._yttv).find(
+            item => item && item.instance && typeof item.instance.resolveCommand === 'function'
+        ) || null;
+    }
 
     function extractQueryFromUrl(url) {
         if (typeof url !== 'string' || !url) return '';
@@ -755,58 +770,154 @@
         }
     }
 
-    function dispatchSearch(query, tries) {
-        if (!query || tries > 60) return;
+    function extractWatchTargetFromUrl(url) {
+        if (typeof url !== 'string' || !url) return null;
+        let videoId = '';
+        let m = url.match(/[?&#]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/);
+        if (m) videoId = m[1];
+        if (!videoId) {
+            m = url.match(/(?:youtu\.be\/|\/shorts\/|\/embed\/|vnd\.youtube:(?:\/\/)?)([A-Za-z0-9_-]{11})(?:[?&#/]|$)/i);
+            if (m) videoId = m[1];
+        }
+        if (!videoId) return null;
+        const lm = url.match(/[?&#]list=([A-Za-z0-9_-]+)/);
+        const playlistId = lm ? lm[1] : '';
+        return { videoId, playlistId };
+    }
+
+    function getCurrentWatchVideoId() {
+        const h = location.hash || '';
+        if (h.indexOf('watch') < 0) return '';
+        const m = h.match(/[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/);
+        return m ? m[1] : '';
+    }
+
+    const WELCOME_BTN_RE = /^(xem ở chế độ khách|watch as guest|continue as guest|use signed out)$/i;
+
+    function isOnWelcomeScreen() {
+        const body = document.body;
+        if (!body) return true;
+        try {
+            const btns = body.querySelectorAll('ytlr-button-renderer,yt-button-container,button,[role="button"]');
+            for (let i = 0; i < btns.length; i++) {
+                const el = btns[i];
+                const label = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                if (WELCOME_BTN_RE.test(label) && el.getBoundingClientRect().width > 0) return true;
+            }
+        } catch (_) {}
+        return false;
+    }
+
+    function dispatchSearch(query, tries, seq) {
+        if (!query || tries > 60 || seq !== deepLinkSeq) return;
 
         // Chờ qua màn hình chào mừng (nếu đang mở lần đầu) và chờ _yttv sẵn sàng
-        const entry = window._yttv && Object.values(window._yttv).find(
-            item => item && item.instance && typeof item.instance.resolveCommand === 'function'
-        );
+        const entry = findYttvEntry();
         if (!entry || !document.body) {
-            setTimeout(() => dispatchSearch(query, tries + 1), 250);
+            setTimeout(() => dispatchSearch(query, tries + 1, seq), 250);
             return;
         }
 
         // Gọi thẳng searchEndpoint của YouTube TV để điền từ khóa vào ô tìm kiếm và hiện kết quả
         setTimeout(() => {
+            if (seq !== deepLinkSeq) return;
             try {
                 entry.instance.resolveCommand({ searchEndpoint: { query } });
             } catch (_) {}
         }, 400);
     }
 
-    function handleDeepLink(url, tag) {
-        const query = extractQueryFromUrl(url);
-        if (!query) return;
-        const key = `${tag}|${query}|${Date.now() >> 11}`; // chống lặp trong ~2 giây
-        if (key === lastHandled) return;
-        lastHandled = key;
-        dispatchSearch(query, 0);
+    function sendWatchCommand(entry, target) {
+        const ep = { videoId: target.videoId };
+        if (target.playlistId) ep.playlistId = target.playlistId;
+        try { entry.instance.resolveCommand({ signalAction: { signal: 'CLOSE_POPUP' } }); } catch (_) {}
+        try { entry.instance.resolveCommand({ signalAction: { signal: 'FLOW_ENDED' } }); } catch (_) {}
+        try { entry.instance.resolveCommand({ watchEndpoint: ep }); } catch (_) {}
     }
 
-    // 1. Đọc từ URL hiện tại (nếu có)
+    function dispatchWatchFallback(target, tag, seq, triggeredAt, tries, sentCount) {
+        if (!target || !target.videoId || seq !== deepLinkSeq || tries > 45) return;
+        if (lastUserKeyAt > triggeredAt) return;
+
+        const entry = findYttvEntry();
+        if (!entry || !document.body || (tag === 'init' && isOnWelcomeScreen())) {
+            setTimeout(() => dispatchWatchFallback(target, tag, seq, triggeredAt, tries + 1, sentCount), 300);
+            return;
+        }
+
+        // Nếu handler gốc của YouTube đã chuyển đúng sang video đang chọn thì không nạp lại
+        if (getCurrentWatchVideoId() === target.videoId) return;
+
+        // Fallback: chủ động điều hướng watchEndpoint khi handler gốc của YouTube bỏ qua deeplink
+        sendWatchCommand(entry, target);
+
+        // Kiểm tra thêm 1 lần nữa sau 900ms phòng trường hợp app vừa thức dậy từ Suspend
+        if (sentCount < 1) {
+            setTimeout(() => dispatchWatchFallback(target, tag, seq, triggeredAt, tries + 1, sentCount + 1), 900);
+        }
+    }
+
+    function handleDeepLink(url, tag) {
+        if (typeof url !== 'string' || !url) return;
+
+        // 1. Ưu tiên xử lý deeplink tìm kiếm (giữ nguyên hành vi SearchWithYTB)
+        const query = extractQueryFromUrl(url);
+        if (query) {
+            const key = `${tag}|${query}|${Date.now() >> 11}`; // chống lặp trong ~2 giây
+            if (key === lastSearchHandled) return;
+            lastSearchHandled = key;
+            const seq = ++deepLinkSeq;
+            dispatchSearch(query, 0, seq);
+            return;
+        }
+
+        // 2. Xử lý fallback mở video CHỈ cho deeplink thật từ hệ thống (init / live), không đụng hashchange nội bộ
+        if (tag !== 'init' && tag !== 'live') return;
+        const target = extractWatchTargetFromUrl(url);
+        if (!target) return;
+
+        const now = Date.now();
+        if (target.videoId === lastWatchId && (now - lastWatchAt) < 1800) return;
+        lastWatchId = target.videoId;
+        lastWatchAt = now;
+
+        const seq = ++deepLinkSeq;
+        // Chờ ngắn để handler gốc của YouTube xử lý trước (live: 500ms, init: 1100ms)
+        const delayMs = tag === 'init' ? 1100 : 550;
+        setTimeout(() => dispatchWatchFallback(target, tag, seq, now, 0, 0), delayMs);
+    }
+
+    // 1. Đọc từ URL hiện tại (chỉ tìm kiếm)
     handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'loc');
     window.addEventListener('hashchange', () => {
         handleDeepLink(`${location.hash || ''}&${location.search || ''}`, 'hash');
     });
 
     // 2. Đọc từ Cobalt h5vcc.runtime (initialDeepLink + onDeepLink)
+    // Đợi _yttv sẵn sàng trước khi đăng ký onDeepLink để KHÔNG chiếm mất unconsumed deep link của YouTube lúc cold start
     function hookH5vcc(tries) {
         const rt = window.h5vcc && window.h5vcc.runtime;
-        if (!rt) {
-            if (tries < 40) setTimeout(() => hookH5vcc(tries + 1), 200);
+        const ready = !!findYttvEntry();
+        if (!rt || (!ready && tries < 60)) {
+            if (tries < 60) setTimeout(() => hookH5vcc(tries + 1), 200);
             return;
         }
-        try {
-            if (rt.initialDeepLink) {
-                handleDeepLink(rt.initialDeepLink, 'init');
-            }
-        } catch (_) {}
-        try {
-            if (rt.onDeepLink && typeof rt.onDeepLink.addListener === 'function') {
-                rt.onDeepLink.addListener(url => handleDeepLink(url, 'live'));
-            }
-        } catch (_) {}
+        setTimeout(() => {
+            try {
+                if (rt.onDeepLink && typeof rt.onDeepLink.addListener === 'function') {
+                    rt.onDeepLink.addListener(url => handleDeepLink(url, 'live'));
+                } else if (typeof rt.addEventListener === 'function' && rt.ondeeplink !== undefined) {
+                    rt.addEventListener('deeplink', ev => {
+                        if (ev && ev.url) handleDeepLink(ev.url, 'live');
+                    });
+                }
+            } catch (_) {}
+            try {
+                if (rt.initialDeepLink) {
+                    handleDeepLink(rt.initialDeepLink, 'init');
+                }
+            } catch (_) {}
+        }, 150);
     }
     hookH5vcc(0);
 })();
